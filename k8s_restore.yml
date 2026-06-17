@@ -1,0 +1,47 @@
+---
+- name: Kubernetes FULL restore from backup
+  hosts: k8s_control_plane
+  gather_facts: false
+
+  vars:
+    backup_root: "k8s-backup-2026-01-20"
+    exclude_namespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+
+  tasks:
+
+    - name: Find namespace folders
+      find:
+        paths: "{{ backup_root }}"
+        file_type: directory
+        depth: 1
+      register: ns_dirs
+
+    - name: Create namespaces
+      shell: >
+        kubectl create ns {{ item.path | basename }}
+        --dry-run=client -o yaml | kubectl apply -f -
+      loop: "{{ ns_dirs.files }}"
+      when: item.path | basename not in exclude_namespaces
+
+    - name: Restore resources (cleaned)
+      shell: |
+        yq eval '
+          del(
+            .metadata.uid,
+            .metadata.resourceVersion,
+            .metadata.generation,
+            .metadata.creationTimestamp,
+            .metadata.managedFields,
+            .metadata.annotations."kubectl.kubernetes.io/last-applied-configuration",
+            .spec.clusterIP,
+            .spec.clusterIPs,
+            .spec.volumeName,
+            .status
+          )' {{ item }} | kubectl apply -f -
+      args:
+        executable: /bin/bash
+      loop: "{{ lookup('ansible.builtin.fileglob', backup_root + '/**/*.yaml', wantlist=True) }}"
+      ignore_errors: true

@@ -1,6 +1,6 @@
 all:
   vars:
-    ansible_user: djuma
+    ansible_user: c_vbundotich
     ansible_python_interpreter: /usr/bin/python3
     
     # Cluster Configuration
