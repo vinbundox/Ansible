@@ -1,34 +1,3 @@
-<<<<<<< HEAD
-# README #
-
-This README would normally document whatever steps are necessary to get your application up and running.
-
-### What is this repository for? ###
-
-* Quick summary
-* Version
-* [Learn Markdown](https://bitbucket.org/tutorials/markdowndemo)
-
-### How do I get set up? ###
-
-* Summary of set up
-* Configuration
-* Dependencies
-* Database configuration
-* How to run tests
-* Deployment instructions
-
-### Contribution guidelines ###
-
-* Writing tests
-* Code review
-* Other guidelines
-
-### Who do I talk to? ###
-
-* Repo owner or admin
-* Other community or team contact
-=======
 # ansible
 Repository that will entail different ansible Playbooks to perform different functions
 
@@ -95,4 +64,3 @@ app01 ansible_host=192.168.237.202
 
 How to Run
 ansible-playbook k8s_gitops_backup.yml
->>>>>>> master
