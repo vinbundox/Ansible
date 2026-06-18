@@ -1,0 +1,52 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root-app
+  namespace: argocd
+
+spec:
+  project: default
+
+  source:
+    repoURL: git clone https://vincentbundotich@bitbucket.org/ezra_workspace/argocd.git #Replace with your Git repository URL
+    targetRevision: main
+    path: applications
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+
+ ##kubectl apply -f bootstrap/root-app.yaml
+---
+ ##applications/clusters.yaml
+
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: clusters
+  namespace: argocd
+
+spec:
+  project: default
+
+  source:
+    repoURL: git clone https://vincentbundotich@bitbucket.org/ezra_workspace/argocd.git # Replace with your Git repository URL
+    targetRevision: main
+    path: clusters
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+
+    syncOptions:
+      - CreateNamespace=true 

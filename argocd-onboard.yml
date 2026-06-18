@@ -1,0 +1,20 @@
+---
+- name: Collect cluster credentials
+  hosts: k8s_clusters
+  become: yes
+
+  roles:
+    - argocd
+    
+- name: Push to Git (ArgoCD sync)
+  hosts: localhost
+  tasks:
+
+    - name: Copy to Git repo
+      shell: |
+        cp output/*.yaml /opt/argocd-gitops/clusters/
+
+        cd /opt/argocd-gitops
+        git add .
+        git commit -m "auto onboard clusters"
+        git push
