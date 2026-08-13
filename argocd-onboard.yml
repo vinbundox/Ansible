@@ -1,20 +1,53 @@
 ---
 - name: Collect cluster credentials
   hosts: k8s_clusters
-  become: yes
+  become: false
 
   roles:
     - argocd
-    
-- name: Push to Git (ArgoCD sync)
+
+- name: Update ArgoCD GitOps repo
   hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    gitops_repo: /mnt/c/Users/vincentbundotich/Desktop/EZRA_core/Devops/argocd
+
   tasks:
 
-    - name: Copy to Git repo
-      shell: |
-        cp output/*.yaml /opt/argocd-gitops/clusters/
+    - name: Sync GitOps repo safely
+      ansible.builtin.shell: |
+        cd {{ gitops_repo }}
 
-        cd /opt/argocd-gitops
-        git add .
-        git commit -m "auto onboard clusters"
-        git push
+        git fetch origin
+        git reset --hard origin/main
+        git clean -fd
+      changed_when: false
+
+    - name: Copy cluster manifests
+      ansible.builtin.copy:
+        src: output/
+        dest: "{{ gitops_repo }}/clusters/"
+        mode: preserve
+
+    - name: Commit changes if any
+      ansible.builtin.shell: |
+        cd {{ gitops_repo }}
+
+        git add clusters/
+
+        if git diff --cached --quiet; then
+          echo "No changes"
+          exit 0
+        fi
+
+        git commit -m "auto onboard cluster $(date +%F-%H%M%S)"
+      register: commit_result
+      changed_when: "'No changes' not in commit_result.stdout"
+
+    - name: Push changes
+      ansible.builtin.shell: |
+        cd {{ gitops_repo }}
+        git push origin main
+      when: commit_result.rc == 0

@@ -1,14 +1,15 @@
 all:
   children:
-
     k8s_clusters:
       hosts:
-        test-evn: # This is a placeholder for the cluster inventory. You can add your cluster details here.
-          ansible_host: 192.168.102.219  # Replace with your cluster's API server IP or hostname
-          ansible_user: vbundotich # Replace with your SSH username
-          ansible_password: Je@rop2027  # Replace with your SSH password
+        mtnghana-qa: # This is a placeholder for the cluster inventory. You can add your cluster details here.
+          ansible_host: 172.20.200.139    # Replace with your cluster's API server IP or hostname
+          ansible_user: vbundotich  # eplace with your SSH username
+          ansible_password: ezra@2025 # Replace with your SSH password
           ansible_python_interpreter: /usr/bin/python3
           ansible_become: true
+          ansible_become_method: sudo
+          ansible_become_pass: ezra@2025
 
     argocd:
       hosts:

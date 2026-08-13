@@ -1,14 +1,14 @@
 all:
   vars:
-    ansible_user: c_vbundotich
-    ansible_password: vbundotich7
+    ansible_user: vbundotich
+    ansible_password: ezra@2025
     ansible_python_interpreter: /usr/bin/python3
     # ansible_become_pass: 
   children:
     k8s_control_plane:
       hosts:
         app01:
-          ansible_host: 192.168.237.208
+          ansible_host: 10.164.80.50
     k8s_workers:
       hosts:
         app02:

@@ -1,14 +1,42 @@
 ---
-# Verify access first
+# =========================
+# STEP 1: GET CA
+# =========================
+- name: Get CA from kube-root-ca ConfigMap
+  command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf
+    get cm kube-root-ca.crt
+    -n kube-public
+    -o jsonpath='{.data.ca\.crt}'
+  register: ca_raw
+  changed_when: false
 
+- name: Encode CA for ArgoCD
+  set_fact:
+    ca_encoded: "{{ ca_raw.stdout | b64encode }}"
+
+
+# =========================
+# STEP 2: VERIFY CLUSTER
+# =========================
 - name: Verify cluster access
   command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes
   register: cluster_check
   changed_when: false
 
-# Create ServiceAccount
 
-- name: Create ArgoCD ServiceAccount
+# =========================
+# STEP 3: SERVICE ACCOUNT (IDEMPOTENT)
+# =========================
+- name: Check ServiceAccount exists
+  command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf
+    get sa argocd-sa -n kube-system
+  register: sa_check
+  failed_when: false
+  changed_when: false
+
+- name: Create ServiceAccount if missing
   shell: |
     cat <<EOF | kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f -
     apiVersion: v1
@@ -17,10 +45,22 @@
       name: argocd-sa
       namespace: kube-system
     EOF
+  when: sa_check.rc != 0
+  changed_when: true
 
-# Create ClusterRoleBinding
 
-- name: Create ClusterRoleBinding
+# =========================
+# STEP 4: CLUSTERROLEBINDING (IDEMPOTENT)
+# =========================
+- name: Check ClusterRoleBinding exists
+  command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf
+    get clusterrolebinding argocd-sa-admin
+  register: crb_check
+  failed_when: false
+  changed_when: false
+
+- name: Create ClusterRoleBinding if missing
   shell: |
     cat <<EOF | kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f -
     apiVersion: rbac.authorization.k8s.io/v1
@@ -36,62 +76,65 @@
       kind: ClusterRole
       name: cluster-admin
     EOF
+  when: crb_check.rc != 0
+  changed_when: true
 
-# Discover API endpoint
+
+# =========================
+# STEP 5: DISCOVER CLUSTER INFO
+# =========================
 
 - name: Get cluster API endpoint
   command: >
     kubectl --kubeconfig=/etc/kubernetes/admin.conf
-    config view --minify -o jsonpath='{.clusters[0].cluster.server}'
-  register: cluster_server
+    config view --minify
+    -o jsonpath='{.clusters[0].cluster.server}'
+  register: cluster_server_cmd
   changed_when: false
-
-# Discover CA
-
-- name: Get cluster CA
-  command: >
-    kubectl --kubeconfig=/etc/kubernetes/admin.conf
-    config view --raw --minify
-    -o jsonpath='{.clusters[0].cluster.certificate-authority-data}'
-  register: ca_data
-  changed_when: false
-
-# Generate token
 
 - name: Get ServiceAccount token
   command: >
     kubectl --kubeconfig=/etc/kubernetes/admin.conf
     create token argocd-sa -n kube-system
-  register: cluster_token
+    --duration=8760h
+  register: cluster_token_cmd
   changed_when: false
 
-# Create local output directory
+- name: Set clean cluster details
+  set_fact:
+    cluster_server: "{{ cluster_server_cmd.stdout | trim }}"
+    cluster_token: "{{ cluster_token_cmd.stdout | trim }}"
 
-- name: Create output directory
+
+# =========================
+# STEP 6: OUTPUT DIRECTORY (SKIP IF EXISTS)
+# =========================
+- name: Check output directory
+  stat:
+    path: output
+  delegate_to: localhost
+  register: outdir
+
+- name: Create output directory if missing
   delegate_to: localhost
   become: false
   file:
     path: output
     state: directory
+    mode: "0755"
+  when: not outdir.stat.exists
+# =========================
+# STEP 7: GENERATE ARGOCD SECRET (SKIP IF EXISTS)
+# =========================
 
-# Generate cluster Secret locally
 
 - name: Generate ArgoCD cluster secret
   template:
     src: cluster-secret.yaml.j2
-    dest: "output/{{ inventory_hostname }}-cluster-secret.yaml"
+    dest: "output/{{ inventory_hostname }}.yaml"
   vars:
     cluster_name: "{{ inventory_hostname }}"
-    cluster_server: "{{ cluster_server.stdout }}"
-    cluster_token: "{{ cluster_token.stdout }}"
-    ca_data: "{{ ca_data.stdout }}"
+    cluster_server: "{{ cluster_server}}"
+    cluster_token: "{{ cluster_token}}"
+    ca_data: "{{ ca_encoded }}"
   delegate_to: localhost
-  become: false
-
-# Show what was discovered
-
-- name: Display cluster details
-  debug:
-    msg:
-      - "Cluster Name: {{ inventory_hostname }}"
-      - "Cluster Server: {{ cluster_server.stdout }}"
