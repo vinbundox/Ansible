@@ -2,18 +2,12 @@ all:
   children:
     k8s_clusters:
       hosts:
-        mtnghana-qa: # This is a placeholder for the cluster inventory. You can add your cluster details here.
-          ansible_host: 172.20.200.139    # Replace with your cluster's API server IP or hostname
-          ansible_user: vbundotich  # eplace with your SSH username
-          ansible_password: ezra@2025 # Replace with your SSH password
+        ********: # This is a placeholder for the cluster inventory. You can add your cluster details here.
+          ansible_host: *********    # Replace with your cluster's API server IP or hostname
+          ansible_user: ******* # eplace with your SSH username
+          ansible_password: ******** # Replace with your SSH password
           ansible_python_interpreter: /usr/bin/python3
           ansible_become: true
           ansible_become_method: sudo
-          ansible_become_pass: ezra@2025
+          ansible_become_pass: ******
 
-    argocd:
-      hosts:
-        argocd-server:
-          ansible_host: 192.168.103.90
-          ansible_user: vbundotich
-          ansible_password: ezra@2025
