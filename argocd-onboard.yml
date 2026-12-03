@@ -3,6 +3,28 @@
   hosts: k8s_clusters
   become: false
 
+  pre_tasks:
+    - name: Validate GitOps repository configuration
+      ansible.builtin.assert:
+        that:
+          - argocd_gitops_repo_url is string
+          - "'<GIT_HOST>' not in argocd_gitops_repo_url"
+          - "'<ORG>' not in argocd_gitops_repo_url"
+          - "'<GITOPS_REPO>' not in argocd_gitops_repo_url"
+        fail_msg: "Set argocd_gitops_repo_url in group_vars/all/main.yaml before onboarding."
+
+    - name: Check local GitOps repository checkout
+      ansible.builtin.stat:
+        path: "{{ argocd_gitops_repo_dir }}"
+      delegate_to: localhost
+      register: gitops_repo_stat
+
+    - name: Require local GitOps repository checkout
+      ansible.builtin.assert:
+        that:
+          - gitops_repo_stat.stat.isdir | default(false)
+        fail_msg: "GitOps checkout not found: {{ argocd_gitops_repo_dir }}"
+
   roles:
     - argocd
 
@@ -11,31 +33,55 @@
   connection: local
   gather_facts: false
 
-  vars:
-    gitops_repo: /mnt/c/Users/vincentbundotich/Desktop/EZRA_core/Devops/argocd
+  vars_files:
+    - group_vars/all/main.yaml
 
   tasks:
 
+    - name: Read current GitOps repository origin
+      ansible.builtin.command:
+        argv:
+          - git
+          - -C
+          - "{{ argocd_gitops_repo_dir }}"
+          - remote
+          - get-url
+          - origin
+      register: gitops_origin
+      changed_when: false
+
+    - name: Ensure GitOps repository origin matches central configuration
+      ansible.builtin.command:
+        argv:
+          - git
+          - -C
+          - "{{ argocd_gitops_repo_dir }}"
+          - remote
+          - set-url
+          - origin
+          - "{{ argocd_gitops_repo_url }}"
+      when: gitops_origin.stdout | trim != argocd_gitops_repo_url
+
     - name: Sync GitOps repo safely
       ansible.builtin.shell: |
-        cd {{ gitops_repo }}
+        cd -- {{ argocd_gitops_repo_dir | quote }}
 
-        git fetch origin
-        git reset --hard origin/main
+        git fetch origin {{ argocd_gitops_branch | quote }}
+        git reset --hard {{ ('origin/' ~ argocd_gitops_branch) | quote }}
         git clean -fd
       changed_when: false
 
     - name: Copy cluster manifests
       ansible.builtin.copy:
-        src: output/
-        dest: "{{ gitops_repo }}/clusters/"
+        src: "{{ argocd_output_dir }}/"
+        dest: "{{ argocd_gitops_repo_dir }}/{{ argocd_clusters_path }}/"
         mode: preserve
 
     - name: Commit changes if any
       ansible.builtin.shell: |
-        cd {{ gitops_repo }}
+        cd -- {{ argocd_gitops_repo_dir | quote }}
 
-        git add clusters/
+        git add {{ argocd_clusters_path | quote }}
 
         if git diff --cached --quiet; then
           echo "No changes"
@@ -48,6 +94,6 @@
 
     - name: Push changes
       ansible.builtin.shell: |
-        cd {{ gitops_repo }}
-        git push origin main
+        cd -- {{ argocd_gitops_repo_dir | quote }}
+        git push origin {{ argocd_gitops_branch | quote }}
       when: commit_result.rc == 0

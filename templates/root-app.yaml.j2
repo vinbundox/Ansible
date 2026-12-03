@@ -1,0 +1,49 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root-app
+  namespace: "{{ argocd_namespace }}"
+
+spec:
+  project: default
+
+  source:
+    repoURL: "{{ argocd_gitops_repo_url }}"
+    targetRevision: "{{ argocd_target_revision }}"
+    path: "{{ argocd_applications_path }}"
+
+  destination:
+    server: "{{ argocd_destination_server }}"
+    namespace: "{{ argocd_namespace }}"
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: clusters
+  namespace: "{{ argocd_namespace }}"
+
+spec:
+  project: default
+
+  source:
+    repoURL: "{{ argocd_gitops_repo_url }}"
+    targetRevision: "{{ argocd_target_revision }}"
+    path: "{{ argocd_clusters_path }}"
+
+  destination:
+    server: "{{ argocd_destination_server }}"
+    namespace: "{{ argocd_namespace }}"
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+
+    syncOptions:
+      - CreateNamespace=true

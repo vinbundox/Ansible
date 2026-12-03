@@ -84,6 +84,21 @@ Edit `inventory/hosts.yaml` before running a playbook:
 * Set the `omdrc-qa` IP for the separate Argo CD onboarding target in `k8s_clusters`. The optional `argocd` group is also defined in this inventory.
 * Passwords are not stored in the inventory. Use `--ask-pass` and `--ask-become-pass` when prompted. For HA deployments, store `vault_haproxy_stats_pass` in encrypted `group_vars/all/vault.yml` (`ansible-vault create group_vars/all/vault.yml`) and pass `--ask-vault-pass`.
 
+### Central application and Argo CD settings
+
+Edit `group_vars/all/main.yaml` to change application and GitOps settings in one place:
+
+* `app_namespace` and `manifest_base_dir` control `k8s-apps-deployments.yaml`. The default manifest directory is `../app-manifests` relative to this Ansible project, with `secrets/`, `configmaps/`, `deployments/`, `services/`, and `statefulsets/` subdirectories.
+* `argocd_gitops_repo_url`, `argocd_target_revision`, `argocd_applications_path`, `argocd_clusters_path`, and `argocd_namespace` are used to render the Argo CD applications. Replace the example Git URL with your repository URL.
+* `argocd_gitops_repo_dir` and `argocd_gitops_branch` control where `argocd-onboard.yml` syncs, commits, and pushes generated cluster secrets.
+
+Render the bootstrap Applications after configuring those values, review the output, then apply it to a cluster where Argo CD is installed:
+```bash
+ansible-playbook argocd-render-root-app.yml
+kubectl apply -f output/root-app.yaml
+```
+The generated `output/` directory is git-ignored because cluster registration manifests contain bearer tokens.
+
 ### 1. Bootstrapping a New HA Cluster
 To run the full end-to-end multi-phase deployment for a High Availability cluster:
 ```bash

@@ -111,7 +111,7 @@
 # =========================
 - name: Check output directory
   stat:
-    path: output
+    path: "{{ argocd_output_dir }}"
   delegate_to: localhost
   register: outdir
 
@@ -119,7 +119,7 @@
   delegate_to: localhost
   become: false
   file:
-    path: output
+    path: "{{ argocd_output_dir }}"
     state: directory
     mode: "0755"
   when: not outdir.stat.exists
@@ -131,7 +131,7 @@
 - name: Generate ArgoCD cluster secret
   template:
     src: cluster-secret.yaml.j2
-    dest: "output/{{ inventory_hostname }}.yaml"
+    dest: "{{ argocd_output_dir }}/{{ inventory_hostname }}.yaml"
   vars:
     cluster_name: "{{ inventory_hostname }}"
     cluster_server: "{{ cluster_server}}"

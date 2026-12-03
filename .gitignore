@@ -1,0 +1,2 @@
+# Generated Argo CD manifests contain cluster credentials and must stay local.
+/output/

@@ -1,0 +1,29 @@
+---
+- name: Render Argo CD root application manifests
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - group_vars/all/main.yaml
+
+  pre_tasks:
+    - name: Validate GitOps repository URL
+      ansible.builtin.assert:
+        that:
+          - "'<GIT_HOST>' not in argocd_gitops_repo_url"
+          - "'<ORG>' not in argocd_gitops_repo_url"
+          - "'<GITOPS_REPO>' not in argocd_gitops_repo_url"
+        fail_msg: "Set argocd_gitops_repo_url in group_vars/all/main.yaml before rendering."
+
+  tasks:
+    - name: Create output directory
+      ansible.builtin.file:
+        path: "{{ argocd_output_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Render root and clusters Argo CD applications
+      ansible.builtin.template:
+        src: templates/root-app.yaml.j2
+        dest: "{{ argocd_bootstrap_manifest_output }}"
+        mode: "0644"
