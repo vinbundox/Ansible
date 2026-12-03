@@ -43,9 +43,9 @@ all:
       ansible_host: "192.0.2.11" # Replace with the second control-plane IP.
       keepalived_priority: 100
       keepalived_state: "BACKUP"
-    worker-01:
+    app02:
       ansible_host: "192.0.2.20" # Replace with a worker IP.
-    worker-02:
+    app03:
       ansible_host: "192.0.2.21" # Replace with a worker IP.
     node-exporter-01:
       ansible_host: "192.0.2.30" # Replace with a standalone exporter target IP.
@@ -67,9 +67,8 @@ all:
 
     k8s_workers:
       hosts:
-        master-app02: {}
-        worker-01: {}
-        worker-02: {}
+        app02: {}
+        app03: {}
 
     k8s_load_balancers:
       children:
