@@ -1,22 +1,104 @@
+---
+# Canonical inventory: define each host and its real IP address only once here.
+# Replace every documentation-only 192.0.2.x address before running Ansible.
+# Set ansible_user to your SSH account. Supply passwords interactively with
+# --ask-pass / --ask-become-pass, or use Ansible Vault; do not store plaintext passwords.
+#
+# Topology selection:
+# - master-worker-k8s.yaml needs exactly one host in k8s_control_plane.
+# - stacked-ha-k8s.yaml needs the HA control planes in k8s_control_plane and
+#   k8s_vip/k8s_vip_interface configured below.
+# Move host names between the groups below to choose the topology; do not repeat IPs.
 all:
   vars:
-    ansible_user: vbundotich
-    ansible_password: ezra@2025
+    ansible_user: "<SSH_USER>"
     ansible_python_interpreter: /usr/bin/python3
-    # ansible_become_pass: 
+
+    # Stacked HA settings. Set the VIP and interface for your network before use.
+    k8s_cluster_name: "k8s-ha-cluster"
+    k8s_version: "1.37.3"
+    k8s_vip: "192.0.2.100"
+    k8s_vip_interface: "ens192"
+    haproxy_frontend_port: 6443
+    kube_api_bind_port: 6444
+    haproxy_backend_target_port: 6444
+    haproxy_check_interval: "3s"
+    haproxy_rise_count: 2
+    haproxy_fall_count: 3
+    haproxy_stats_port: 8404
+    haproxy_stats_user: "admin"
+    # Define vault_haproxy_stats_pass in encrypted group_vars/all/vault.yml.
+    haproxy_stats_pass: "{{ vault_haproxy_stats_pass }}"
+    pod_network_cidr: "10.244.0.0/16"
+    service_subnet: "10.96.0.0/12"
+
+  # Authoritative host/IP map. Add hosts and IPs here only once.
+  hosts:
+    master-app01:
+      ansible_host: "192.0.2.10" # Replace with the first control-plane IP.
+      first_control_plane: true
+      keepalived_priority: 110
+      keepalived_state: "MASTER"
+    master-app02:
+      ansible_host: "192.0.2.11" # Replace with the second control-plane IP.
+      keepalived_priority: 100
+      keepalived_state: "BACKUP"
+    worker-01:
+      ansible_host: "192.0.2.20" # Replace with a worker IP.
+    worker-02:
+      ansible_host: "192.0.2.21" # Replace with a worker IP.
+    node-exporter-01:
+      ansible_host: "192.0.2.30" # Replace with a standalone exporter target IP.
+    node-exporter-02:
+      ansible_host: "192.0.2.31" # Replace with a standalone exporter target IP.
+    omdrc-qa:
+      ansible_host: "192.0.2.32" # Replace with the Argo CD onboarding target IP.
+    argocd-server:
+      ansible_host: "192.0.2.33" # Replace if using the standalone Argo CD host group.
+
   children:
+    # For a single-control-plane master/worker cluster, keep one control plane
+    # active and put the remaining nodes under k8s_workers.
+    # For stacked HA, activate the additional control-plane hosts and set the VIP.
     k8s_control_plane:
       hosts:
-        app01:
-          ansible_host: 10.164.80.50
+        master-app01: {}
+        # master-app02: {}
+
     k8s_workers:
       hosts:
-        app02:
-          #ansible_host: 192.1.2.1
-        app03:
-          #ansible_host: 192.1.2.2
+        master-app02: {}
+        worker-01: {}
+        worker-02: {}
+
+    k8s_load_balancers:
+      children:
+        k8s_control_plane:
+
+    k8s_cluster:
+      children:
+        k8s_control_plane:
+        k8s_workers:
 
     k8s_nodes:
       children:
-        k8s_control_plane:
-        #k8s_workers:
+        k8s_cluster:
+
+    # Argo CD onboarding runs against its separately configured cluster host.
+    k8s_clusters:
+      hosts:
+        omdrc-qa: {}
+      vars:
+        ansible_become: true
+        ansible_become_method: sudo
+
+    argocd:
+      hosts:
+        argocd-server: {}
+
+    # Standalone Node Exporter targets. Add other defined hosts here as needed.
+    # The playbook enforces a total target count between 1 and 9.
+    node_exporters:
+      hosts:
+        node-exporter-01: {}
+        node-exporter-02: {}

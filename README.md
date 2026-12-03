@@ -65,19 +65,34 @@ Before running the provisioning playbooks, ensure your target hosts meet these b
 
 * **Hardware Footprint:** Minimum `2 GB RAM` (or `1800 MB+` of strictly free memory available) per node[cite: 3].
 * **Runtime Layer:** Configured out-of-the-box to track through Docker backed by the `cri-dockerd` engine layer[cite: 1, 3].
-* **Inventory Structure:** High-availability playbooks require your target nodes to be explicitly split into the `k8s_control_plane` and `k8s_workers` inventory host groups[cite: 1, 3].
+* **Inventory Structure:** Configure host addresses once in `inventory/hosts.yaml`, then assign host names to `k8s_control_plane` and `k8s_workers`. Use one control plane for `master-worker-k8s.yaml`; select multiple control planes for `stacked-ha-k8s.yaml`.
 * **Global Variables:** Variables such as `k8s_vip`, `kube_api_bind_port`, and `haproxy_frontend_port` must be defined within your group variables or inventory file prior to deploying an HA architecture[cite: 1].
 
 ---
 
 ## 🚀 Execution Guide
 
+### Configure the shared inventory
+
+Edit `inventory/hosts.yaml` before running a playbook:
+
+* Replace each documentation-only `192.0.2.x` address (including the HA VIP) with an address from your network.
+* Set `ansible_user` to the SSH account used on the nodes.
+* Each host and its IP is defined once under `all.hosts`; select its role by adding its host name to the relevant groups below.
+* For `master-worker-k8s.yaml`, keep exactly one host in `k8s_control_plane` and put other nodes in `k8s_workers`. For `stacked-ha-k8s.yaml`, put the HA control planes in `k8s_control_plane`, configure the VIP and interface, and move those hosts out of `k8s_workers`.
+* `node_exporters` contains the two standalone exporter hosts by default. Add any other host names from the inventory map to this group as needed; the total must be between 1 and 9.
+* Set the `omdrc-qa` IP for the separate Argo CD onboarding target in `k8s_clusters`. The optional `argocd` group is also defined in this inventory.
+* Passwords are not stored in the inventory. Use `--ask-pass` and `--ask-become-pass` when prompted. For HA deployments, store `vault_haproxy_stats_pass` in encrypted `group_vars/all/vault.yml` (`ansible-vault create group_vars/all/vault.yml`) and pass `--ask-vault-pass`.
+
 ### 1. Bootstrapping a New HA Cluster
 To run the full end-to-end multi-phase deployment for a High Availability cluster:
 ```bash
-ansible-playbook -i inventory/ha-hosts.yaml stacked-ha-k8s.yaml
-or 
-ansible-playbook -i inventory/hosts.yaml <playbook_name>.yaml
+ansible-playbook -i inventory/hosts.yaml stacked-ha-k8s.yaml --ask-vault-pass
+```
+For a single-control-plane cluster:
+```bash
+ansible-playbook -i inventory/hosts.yaml master-worker-k8s.yaml
+```
 
 
 ### 2. Micro-Targeting Deployment Stages (Tags)
@@ -85,23 +100,21 @@ ansible-playbook -i inventory/hosts.yaml <playbook_name>.yaml
 The provisioning architecture features built-in tag targets, allowing you to run specific steps without executing the full playbook:
 
 # Run only pre-flight environment validations
-ansible-playbook -i inventory/ha-hosts.yaml stacked-ha-k8s.yaml --tags "validation"
+ansible-playbook -i inventory/hosts.yaml stacked-ha-k8s.yaml --tags "validation" --ask-vault-pass
 
 # Target only the installation/verification of the container runtime (Docker/cri-dockerd)
-ansible-playbook -i inventory/ha-hosts.yaml stacked-ha-k8s.yaml --tags "docker"
+ansible-playbook -i inventory/hosts.yaml stacked-ha-k8s.yaml --tags "docker" --ask-vault-pass
 
 # Deploy only Keepalived & HAProxy static control plane load balancers
-ansible-playbook -i inventory/ha-hosts.yaml stacked-ha-k8s.yaml --tags "ha"
+ansible-playbook -i inventory/hosts.yaml stacked-ha-k8s.yaml --tags "ha" --ask-vault-pass
 
 # Scale out and join only the designated worker nodes to the active cluster
-ansible-playbook -i inventory/ha-hosts.yaml stacked-ha-k8s.yaml --tags "join-workers"
+ansible-playbook -i inventory/hosts.yaml stacked-ha-k8s.yaml --tags "join-workers" --ask-vault-pass
 
 3. Merging Remote Contexts Locally
 To securely capture cluster credentials and map them locally:
 
 ansible-playbook -i inventory/hosts.yaml add-kubeconfig-local.yaml
-or 
-ansible-playbook -i inventory/ha-hosts.yaml stacked-ha-k8s.yaml
 
 Note: You will be prompted directly in your terminal to provide an alphanumeric name for your cluster to keep your context configurations isolated[cite: 10].
 
@@ -113,7 +126,7 @@ Note: You will be prompted directly in your terminal to provide an alphanumeric 
 5. Running Full Disaster Recovery Restores
     To apply a controller-local backup to a freshly provisioned cluster, set `backup_dir` to the extracted `k8s-backup` folder and target the destination control plane:
       ```bash
-      ansible-playbook -i inventory/ha-hosts.yaml k8s_restore.yml \
+      ansible-playbook -i inventory/hosts.yaml k8s_restore.yml \
         --limit master-app02 \
         -e "backup_dir=$PWD/../k8s-backups/<backup-name>/k8s-backup"
       ```
@@ -122,25 +135,25 @@ Note: You will be prompted directly in your terminal to provide an alphanumeric 
 6. Node Diagnostics, Reset, and Full Destruction
    Diagnose kubelet and runtime state across control-plane and worker nodes:
    ```bash
-   ansible-playbook -i inventory/ha-hosts.yaml debug-kubelet.yaml --limit master-app01
+   ansible-playbook -i inventory/hosts.yaml debug-kubelet.yaml --limit master-app01
    ```
 
    Reset Kubernetes state on one selected node at a time; drain workloads before resetting a live cluster node:
    ```bash
-   ansible-playbook -i inventory/ha-hosts.yaml reset-cluster.yaml --limit master-app02
+   ansible-playbook -i inventory/hosts.yaml reset-cluster.yaml --limit master-app02
    ```
    This stops kubelet and removes node-local Kubernetes/CNI state. It preserves Docker/containerd, firewall rules, CNI binaries, and user kubeconfig files. `kubeadm reset` does not delete the old Node object from the API; remove it from a reachable cluster with `kubectl delete node <node-name>` if needed.
 
    To completely decommission all control-plane and worker nodes, inspect the inventory first and provide the required explicit confirmation:
    ```bash
-   ansible-playbook -i inventory/ha-hosts.yaml destroy-docker-k8s.yaml \
+   ansible-playbook -i inventory/hosts.yaml destroy-docker-k8s.yaml \
      -e "destroy_confirmation=DESTROY-CLUSTER-AND-DATA"
    ```
    This removes Kubernetes, Docker/containerd, and Docker images, containers, and volumes from the selected cluster nodes, one host at a time. It does not flush host firewall rules, remove user kubeconfig files, or re-enable swap automatically. Back up any data you need before running it.
 
 7. Installing Prometheus Node Exporter
-   Configure up to 9 targets in `inventory/node-exporter-hosts.yaml`, then run:
+   Configure up to 9 targets in the `node_exporters` group in `inventory/hosts.yaml`, then run:
    ```bash
-   ansible-playbook -i inventory/node-exporter-hosts.yaml node-exporter.yaml --ask-pass --ask-become-pass
+   ansible-playbook -i inventory/hosts.yaml node-exporter.yaml --ask-pass --ask-become-pass
    ```
    The playbook installs one host at a time and supports Linux distributions that use systemd and have a matching upstream Node Exporter architecture build. The Ansible controller downloads and verifies the release archive, then copies it to each target; target hosts do not need direct GitHub access. Windows and macOS require platform-specific exporters and are not covered by this playbook.
