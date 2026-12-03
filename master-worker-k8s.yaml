@@ -125,6 +125,21 @@
   hosts: k8s_control_plane:k8s_workers
   become: true
   gather_facts: yes
+  vars:
+    cri_dockerd_version: "0.4.11"
+    cri_dockerd_deb_arch_map:
+      x86_64: amd64
+      aarch64: arm64
+    cri_dockerd_deb_os_map:
+      Ubuntu: ubuntu
+      Debian: debian
+    cri_dockerd_deb_release_map:
+      Ubuntu:
+        - jammy
+        - noble
+      Debian:
+        - bullseye
+        - bookworm
   
   tasks:
     - name: Check if Docker is already installed
@@ -175,7 +190,7 @@
           copy:
             dest: /etc/apt/sources.list.d/docker.list
             content: |
-              deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }} {{ ansible_lsb.codename }} stable
+              deb [arch={{ {'x86_64': 'amd64', 'aarch64': 'arm64', 'ppc64le': 'ppc64el', 'armv7l': 'armhf', 's390x': 's390x'}.get(ansible_architecture, ansible_architecture) }} signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }} {{ ansible_lsb.codename }} stable
             mode: '0644'
           register: docker_repo_added
           
@@ -192,7 +207,7 @@
               - containerd.io
               - docker-buildx-plugin
               - docker-compose-plugin
-            state: present
+            state: latest
       when: 
         - ansible_os_family == "Debian"
         - docker_installed.rc != 0
@@ -227,7 +242,7 @@
               - containerd.io
               - docker-buildx-plugin
               - docker-compose-plugin
-            state: present
+            state: latest
       when: 
         - ansible_os_family == "RedHat"
         - docker_installed.rc != 0
@@ -299,9 +314,20 @@
     # ========================================
     - name: Install cri-dockerd (Debian/Ubuntu)
       block:
+        - name: Validate cri-dockerd Debian package architecture
+          ansible.builtin.assert:
+            that:
+              - ansible_distribution in cri_dockerd_deb_os_map
+              - ansible_distribution_release in cri_dockerd_deb_release_map.get(ansible_distribution, [])
+              - ansible_architecture in cri_dockerd_deb_arch_map
+            fail_msg: >-
+              No cri-dockerd Debian package is configured for
+              {{ ansible_distribution }} {{ ansible_distribution_release }}
+              on {{ ansible_architecture }}.
+
         - name: Download cri-dockerd deb package
           get_url:
-            url: "https://github.com/Mirantis/cri-dockerd/releases/download/v0.3.17/cri-dockerd_0.3.17.3-0.debian-bookworm_amd64.deb"
+            url: "https://github.com/Mirantis/cri-dockerd/releases/download/v{{ cri_dockerd_version }}/cri-dockerd_{{ cri_dockerd_version }}.3-0.{{ cri_dockerd_deb_os_map[ansible_distribution] }}-{{ ansible_distribution_release }}_{{ cri_dockerd_deb_arch_map[ansible_architecture] }}.deb"
             dest: /tmp/cri-dockerd.deb
             mode: '0644'
             
@@ -314,9 +340,19 @@
     
     - name: Install cri-dockerd (RHEL/CentOS/Rocky)
       block:
+        - name: Validate cri-dockerd RPM package architecture
+          ansible.builtin.assert:
+            that:
+              - ansible_architecture == "x86_64"
+              - ansible_distribution_major_version in ["8", "9"]
+            fail_msg: >-
+              No cri-dockerd RPM package is configured for
+              {{ ansible_distribution }} {{ ansible_distribution_version }}
+              on {{ ansible_architecture }}.
+
         - name: Download cri-dockerd rpm package
           get_url:
-            url: "https://github.com/Mirantis/cri-dockerd/releases/download/v0.3.17/cri-dockerd-0.3.17-3.el8.x86_64.rpm"
+            url: "https://github.com/Mirantis/cri-dockerd/releases/download/v{{ cri_dockerd_version }}/cri-dockerd-{{ cri_dockerd_version }}-3.el{{ ansible_distribution_major_version }}.x86_64.rpm"
             dest: /tmp/cri-dockerd.rpm
             mode: '0644'
             
@@ -364,6 +400,8 @@
   hosts: k8s_control_plane:k8s_workers
   become: true
   gather_facts: yes
+  vars:
+    kubernetes_repo_version: "v1.37"
   
   tasks:
     - name: Check if Kubernetes is already installed
@@ -389,7 +427,7 @@
             
         - name: Download Kubernetes GPG key
           shell: |
-            curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.33/deb/Release.key | 
+            curl -fsSL https://pkgs.k8s.io/core:/stable:/{{ kubernetes_repo_version }}/deb/Release.key |
             gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
           args:
             creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
@@ -403,7 +441,7 @@
           copy:
             dest: /etc/apt/sources.list.d/kubernetes.list
             content: |
-              deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.33/deb/ /
+              deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/{{ kubernetes_repo_version }}/deb/ /
             mode: '0644'
           register: k8s_repo_added
           
@@ -439,10 +477,10 @@
           yum_repository:
             name: kubernetes
             description: Kubernetes
-            baseurl: "https://pkgs.k8s.io/core:/stable:/v1.33/rpm/"
+            baseurl: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_repo_version }}/rpm/"
             enabled: yes
             gpgcheck: yes
-            gpgkey: "https://pkgs.k8s.io/core:/stable:/v1.33/rpm/repodata/repomd.xml.key"
+            gpgkey: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_repo_version }}/rpm/repodata/repomd.xml.key"
             repo_gpgcheck: yes
             
         - name: Install Kubernetes packages

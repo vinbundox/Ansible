@@ -1,7 +1,7 @@
 ---
-- name: GitOps Kubernetes Backup 
+- name: GitOps Kubernetes Backup
   hosts: k8s_control_plane
-  gather_facts: yes
+  gather_facts: true
   become: false
 
   vars:
@@ -9,12 +9,8 @@
     base_dir: "{{ playbook_dir }}/../k8s-backups/{{ ansible_host }}-{{ ansible_date_time.date }}"
 
   tasks:
-
-    # -----------------------------
-    # 1️⃣ Detect kubeconfig
-    # -----------------------------
     - name: Detect kubeconfig
-      shell: |
+      ansible.builtin.shell: |
         if [ -f ~/.kube/config ]; then
           echo ~/.kube/config
         elif [ -f /etc/kubernetes/admin.conf ]; then
@@ -25,156 +21,149 @@
       register: kubeconfig
       changed_when: false
 
-    # -----------------------------
-    # 2️⃣ Get namespaces
-    # -----------------------------
     - name: Get namespaces
-      shell: |
+      ansible.builtin.shell: |
         export KUBECONFIG={{ kubeconfig.stdout }}
         kubectl get ns -o jsonpath='{.items[*].metadata.name}'
       register: ns_raw
       changed_when: false
 
     - name: Set namespaces
-      set_fact:
-        namespaces: "{{ ns_raw.stdout.split(' ') | reject('match','kube-system|kube-public|kube-node-lease') | list }}"
+      ansible.builtin.set_fact:
+        namespaces: "{{ ns_raw.stdout.split(' ') | reject('match', 'kube-system|kube-public|kube-node-lease') | list }}"
 
-    # -----------------------------
-    # 3️⃣ Create local directory
-    # -----------------------------
-    - name: Create local backup directory
-      delegate_to: localhost
-      file:
-        path: "{{ base_dir }}"
+    - name: Create unique remote backup directory
+      ansible.builtin.tempfile:
         state: directory
+        prefix: k8s-backup_
+      register: remote_backup_dir
 
-    # -----------------------------
-    # 4️⃣ Export CLEAN Kubernetes YAML (IMPROVED)
-    # -----------------------------
-    - name: Check if yq exists on remote
-      shell: command -v yq || echo "not_found"
-      register: yq_check
-      changed_when: false
-      failed_when: false
+    - name: Export, transfer, and extract backup
+      block:
+        - name: Create local backup directory
+          ansible.builtin.file:
+            path: "{{ base_dir }}"
+            state: directory
+          delegate_to: localhost
 
-    - name: Check if kubectl neat exists
-      shell: command -v kubectl-neat || echo "not_found"
-      register: neat_check
-      changed_when: false
-      failed_when: false
+        - name: Check if yq exists on remote
+          ansible.builtin.shell: command -v yq
+          register: yq_check
+          changed_when: false
+          failed_when: false
 
-    - name: Prompt user if no cleaner tool exists
-      pause:
-        prompt: |
-          ⚠️ Neither yq nor kubectl-neat is installed on target node.
-          Continue with RAW YAML backup? (yes/no)
-      register: user_choice
-      when:
-        - yq_check.rc != 0
-        - neat_check.rc != 0
+        - name: Check if kubectl-neat exists on remote
+          ansible.builtin.shell: |
+            if command -v kubectl-neat >/dev/null 2>&1; then
+              exit 0
+            fi
+            kubectl neat --help >/dev/null 2>&1
+          register: neat_check
+          changed_when: false
+          failed_when: false
 
-    - name: Stop if user declines
-      fail:
-        msg: "❌ Backup stopped — no YAML cleaner available."
-      when:
-        - yq_check.rc != 0
-        - neat_check.rc != 0
-        - user_choice.user_input | lower not in ['yes', 'y']
+        - name: Prompt user if no cleaner tool exists
+          ansible.builtin.pause:
+            prompt: |
+              Neither yq nor kubectl-neat is installed on target node.
+              Continue with RAW YAML backup? (yes/no)
+          register: user_choice
+          when:
+            - yq_check.rc != 0
+            - neat_check.rc != 0
+          delegate_to: localhost
 
-    - name: Export Kubernetes resources (smart clean)
-      shell: |
-        export KUBECONFIG={{ kubeconfig.stdout }}
+        - name: Stop if user declines
+          ansible.builtin.fail:
+            msg: "Backup stopped because no YAML cleaner is available."
+          when:
+            - yq_check.rc != 0
+            - neat_check.rc != 0
+            - user_choice.user_input | lower not in ['yes', 'y']
 
-        TYPES="deployments statefulsets daemonsets services configmaps serviceaccounts ingress persistentvolumeclaims VirtualService"
+        - name: Export Kubernetes resources
+          ansible.builtin.shell: |
+            export KUBECONFIG={{ kubeconfig.stdout }}
 
-        mkdir -p /tmp/k8s-backup
+            TYPES="deployments statefulsets daemonsets services configmaps serviceaccounts ingress persistentvolumeclaims VirtualService"
+            BACKUP_DIR="{{ remote_backup_dir.path }}/k8s-backup"
+            mkdir -p "$BACKUP_DIR"
 
-        for ns in {{ namespaces | join(' ') }}; do
-          for type in $TYPES; do
-            mkdir -p /tmp/k8s-backup/$ns/$type
+            for ns in {{ namespaces | join(' ') }}; do
+              for type in $TYPES; do
+                mkdir -p "$BACKUP_DIR/$ns/$type"
 
-            kubectl get $type -n $ns -o name 2>/dev/null | while read obj; do
-              name=$(echo $obj | cut -d/ -f2)
-              file="/tmp/k8s-backup/$ns/$type/$name.yaml"
+                kubectl get "$type" -n "$ns" -o name 2>/dev/null | while read -r obj; do
+                  [ -n "$obj" ] || continue
+                  name=${obj#*/}
+                  file="$BACKUP_DIR/$ns/$type/$name.yaml"
 
-              if command -v yq &>/dev/null; then
-                kubectl get $obj -n $ns -o yaml \
-                | yq eval 'del(
-                    .metadata.creationTimestamp,
-                    .metadata.resourceVersion,
-                    .metadata.uid,
-                    .metadata.selfLink,
-                    .metadata.generation,
-                    .metadata.managedFields,
-                    .metadata.annotations."kubectl.kubernetes.io/last-applied-configuration",
-                    .metadata.annotations."deployment.kubernetes.io/revision",
-                    .status
-                  )' - \
-                > "$file"
-
-              elif command -v kubectl-neat &>/dev/null || kubectl neat &>/dev/null; then
-                kubectl get $obj -n $ns -o yaml \
-                | kubectl neat \
-                > "$file"
-
-              else
-                kubectl get $obj -n $ns -o yaml > "$file"
-              fi
-
+                  if command -v yq >/dev/null 2>&1; then
+                    kubectl get "$obj" -n "$ns" -o yaml \
+                    | yq eval 'del(
+                        .metadata.creationTimestamp,
+                        .metadata.resourceVersion,
+                        .metadata.uid,
+                        .metadata.selfLink,
+                        .metadata.generation,
+                        .metadata.managedFields,
+                        .metadata.annotations."kubectl.kubernetes.io/last-applied-configuration",
+                        .metadata.annotations."deployment.kubernetes.io/revision",
+                        .status
+                      )' - \
+                    > "$file"
+                  elif command -v kubectl-neat >/dev/null 2>&1; then
+                    kubectl get "$obj" -n "$ns" -o yaml | kubectl-neat > "$file"
+                  elif kubectl neat --help >/dev/null 2>&1; then
+                    kubectl get "$obj" -n "$ns" -o yaml | kubectl neat > "$file"
+                  else
+                    kubectl get "$obj" -n "$ns" -o yaml > "$file"
+                  fi
+                done
+              done
             done
-          done
-        done
-      args:
-        executable: /bin/bash
+          args:
+            executable: /bin/bash
 
-    # -----------------------------
-    # 5️⃣ CREATE TAR ARCHIVE ON REMOTE
-    # -----------------------------
-    - name: Archive Kubernetes backup on remote
-      shell: |
-        tar -czf /tmp/k8s-backup.tar.gz -C /tmp k8s-backup
-      args:
-        executable: /bin/bash
+        - name: Archive Kubernetes backup on remote
+          ansible.builtin.command:
+            argv:
+              - tar
+              - -czf
+              - "{{ remote_backup_dir.path }}/k8s-backup.tar.gz"
+              - -C
+              - "{{ remote_backup_dir.path }}"
+              - k8s-backup
 
-    # -----------------------------
-    # 6️⃣ FETCH TAR FILE TO LOCAL
-    # -----------------------------
-    - name: Fetch backup archive to local controller
-      fetch:
-        src: /tmp/k8s-backup.tar.gz
-        dest: "{{ base_dir }}/"
-        flat: yes
+        - name: Fetch backup archive to local controller
+          ansible.builtin.fetch:
+            src: "{{ remote_backup_dir.path }}/k8s-backup.tar.gz"
+            dest: "{{ base_dir }}/k8s-backup.tar.gz"
+            flat: true
 
-    # -----------------------------
-    # 7️⃣ EXTRACT LOCALLY
-    # -----------------------------
-    - name: Extract backup on local machine
-      delegate_to: localhost
-      shell: |
-        tar -xzf {{ base_dir }}/k8s-backup.tar.gz -C {{ base_dir }}
+        - name: Extract backup on local machine
+          ansible.builtin.unarchive:
+            src: "{{ base_dir }}/k8s-backup.tar.gz"
+            dest: "{{ base_dir }}"
+            remote_src: false
+          delegate_to: localhost
 
-    # -----------------------------
-    # 8️⃣ CLEANUP REMOTE
-    # -----------------------------
-    - name: Cleanup remote temp files
-      shell: |
-        rm -rf /tmp/k8s-backup /tmp/k8s-backup.tar.gz
-      args:
-        executable: /bin/bash
+        - name: Remove local archive after extraction
+          ansible.builtin.file:
+            path: "{{ base_dir }}/k8s-backup.tar.gz"
+            state: absent
+          delegate_to: localhost
 
-    # -----------------------------
-    # 9️⃣ CLEAN LOCAL TAR (optional)
-    # -----------------------------
-    - name: Remove archive file from local folder
-      delegate_to: localhost
-      file:
-        path: "{{ base_dir }}/k8s-backup.tar.gz"
-        state: absent
+      always:
+        - name: Remove all temporary backup data from remote host
+          ansible.builtin.file:
+            path: "{{ remote_backup_dir.path }}"
+            state: absent
+          when:
+            - remote_backup_dir is defined
+            - remote_backup_dir.path is defined
 
-    # -----------------------------
-    # 🔟 FINAL OUTPUT
-    # -----------------------------
     - name: Backup completed
+      ansible.builtin.debug:
+        msg: "Kubernetes backup saved locally at {{ base_dir }}"
       delegate_to: localhost
-      debug:
-        msg: "✅ Kubernetes backup saved at {{ base_dir }}"

@@ -16,6 +16,8 @@
 - name: WARNING - Confirm Cluster Destruction
   hosts: localhost
   gather_facts: no
+  vars:
+    destroy_confirmation: ""
   
   tasks:
     - name: Display destruction warning
@@ -26,24 +28,20 @@
           - "This playbook will completely destroy:"
           - "  - Kubernetes cluster (all control plane and worker nodes)"
           - "  - All pods, services, and workloads"
-          - "  - Docker and containerd"
-          - "  - All container images and volumes"
-          - "  - All configuration files"
+          - "  - Kubernetes and Docker configuration files"
+          - "  - Docker container data, images, and volumes"
+          - "  - Host firewall tables and policies will NOT be flushed"
           - ""
-          - "Target nodes: {{ groups.get('k8s_cluster', groups.get('k8s_nodes', [])) | join(', ') }}"
-          - ""
-          - "Press Ctrl+C and then 'A' to abort"
-          
-    - name: Pause for confirmation
-      pause:
-        prompt: "Type 'destroy' to continue"
-      register: confirmation
-      
-    - name: Validate confirmation
+          - "Target nodes: {{ (groups.get('k8s_control_plane', []) + groups.get('k8s_workers', [])) | join(', ') }}"
+
+    - name: Require explicit destructive confirmation
       assert:
         that:
-          - confirmation.user_input == "destroy"
-        fail_msg: "Destruction aborted - confirmation not provided"
+          - (groups.get('k8s_control_plane', []) | length + groups.get('k8s_workers', []) | length) > 0
+          - destroy_confirmation == "DESTROY-CLUSTER-AND-DATA"
+        fail_msg: >-
+          Destruction aborted. Provide
+          -e destroy_confirmation=DESTROY-CLUSTER-AND-DATA after confirming the target inventory.
 
 # =============================================================================
 # Phase 1: Reset Kubernetes Cluster (All Nodes)
@@ -52,18 +50,35 @@
   hosts: k8s_control_plane:k8s_workers
   become: true
   gather_facts: yes
+  serial: 1
   
   tasks:
+    - name: Require supported Linux distribution and systemd
+      ansible.builtin.assert:
+        that:
+          - ansible_system == "Linux"
+          - ansible_service_mgr == "systemd"
+          - ansible_os_family in ["Debian", "RedHat"]
+        fail_msg: >-
+          Destruction is supported only on Debian-family or RedHat-family Linux
+          hosts running systemd.
+
     - name: Check if Kubernetes is installed
       stat:
         path: /etc/kubernetes
       register: k8s_exists
       
     - name: Check if kubeadm exists
-      command: which kubeadm
+      shell: command -v kubeadm
       register: kubeadm_exists
       failed_when: false
       changed_when: false
+
+    - name: Require kubeadm to reset existing Kubernetes state
+      assert:
+        that:
+          - not k8s_exists.stat.exists or kubeadm_exists.rc == 0
+        fail_msg: "Kubernetes state exists but kubeadm is unavailable; stopping before removing state."
       
     - name: Check if kubelet service exists
       systemd:
@@ -86,7 +101,6 @@
       when: 
         - kubelet_service.status is defined
         - k8s_exists.stat.exists
-      ignore_errors: yes
       
     - name: Reset kubeadm (with cri-dockerd)
       command: kubeadm reset --force --cri-socket=unix:///var/run/cri-dockerd.sock
@@ -94,7 +108,6 @@
         - k8s_exists.stat.exists
         - kubeadm_exists.rc == 0
       register: kubeadm_reset_result
-      failed_when: false
       
     - name: Display kubeadm reset result
       debug:
@@ -108,6 +121,7 @@
   hosts: k8s_control_plane:k8s_workers
   become: true
   gather_facts: yes
+  serial: 1
   
   tasks:
     - name: Check which Kubernetes packages are installed (Debian/Ubuntu)
@@ -130,9 +144,8 @@
         - kubectl
       when: 
         - ansible_os_family == "Debian"
-        - k8s_packages_installed.stdout_lines | default([]) | length > 0
-      ignore_errors: yes
-      
+        - item in k8s_packages_installed.stdout_lines | default([])
+
     - name: Remove Kubernetes packages (Debian/Ubuntu)
       apt:
         name:
@@ -156,7 +169,6 @@
         state: absent
       when: ansible_os_family == "RedHat"
       register: k8s_remove_result_rhel
-      ignore_errors: yes
       
     - name: Remove Kubernetes directories
       file:
@@ -181,8 +193,6 @@
         - /etc/apt/sources.list.d/kubernetes.list
         - /etc/apt/keyrings/kubernetes-apt-keyring.gpg
         - /etc/yum.repos.d/kubernetes.repo
-        - /home/{{ ansible_user }}/.kube
-        - /root/.kube
         
     - name: Remove kubectl bash completion
       file:
@@ -196,8 +206,12 @@
   hosts: k8s_control_plane
   become: true
   gather_facts: yes
+  serial: 1
   
   tasks:
+    - name: Gather systemd service state
+      ansible.builtin.service_facts:
+
     - name: Check if this node is a load balancer
       set_fact:
         is_load_balancer: "{{ inventory_hostname in groups.get('k8s_load_balancers', []) }}"
@@ -215,15 +229,17 @@
       systemd:
         name: haproxy
         state: stopped
-      when: is_load_balancer | default(false)
-      ignore_errors: yes
+      when:
+        - is_load_balancer | default(false)
+        - "'haproxy.service' in ansible_facts.services"
       
     - name: Stop Keepalived service
       systemd:
         name: keepalived
         state: stopped
-      when: is_load_balancer | default(false)
-      ignore_errors: yes
+      when:
+        - is_load_balancer | default(false)
+        - "'keepalived.service' in ansible_facts.services"
       
     - name: Remove HAProxy and Keepalived packages (Debian/Ubuntu)
       apt:
@@ -261,12 +277,37 @@
         - /usr/local/bin/keepalived-notify.sh
       when: is_load_balancer | default(false)
         
-    - name: Remove Virtual IP (if assigned)
-      command: ip addr del {{ k8s_vip }}/32 dev {{ k8s_vip_interface }}
-      when: 
+    - name: Check whether the configured Virtual IP is assigned
+      ansible.builtin.command:
+        argv:
+          - ip
+          - -o
+          - address
+          - show
+          - dev
+          - "{{ k8s_vip_interface }}"
+      register: vip_interface_addresses
+      changed_when: false
+      when:
         - is_load_balancer | default(false)
         - k8s_vip is defined
-      ignore_errors: yes
+        - k8s_vip_interface is defined
+
+    - name: Remove Virtual IP when present
+      ansible.builtin.command:
+        argv:
+          - ip
+          - address
+          - del
+          - "{{ k8s_vip }}/32"
+          - dev
+          - "{{ k8s_vip_interface }}"
+      when:
+        - is_load_balancer | default(false)
+        - k8s_vip is defined
+        - k8s_vip_interface is defined
+        - vip_interface_addresses.stdout is defined
+        - (k8s_vip + '/32') in vip_interface_addresses.stdout
 
 # =============================================================================
 # Phase 4: Remove Docker and Container Runtime
@@ -275,6 +316,7 @@
   hosts: k8s_control_plane:k8s_workers
   become: true
   gather_facts: yes
+  serial: 1
   
   tasks:
     - name: Check if Docker is installed
@@ -314,14 +356,12 @@
       when: 
         - docker_exists.rc == 0
         - docker_containers.stdout != ""
-      ignore_errors: yes
       
     - name: Remove all containers
       shell: docker rm -f $(docker ps -aq)
       when: 
         - docker_exists.rc == 0
         - docker_containers.stdout != ""
-      ignore_errors: yes
       
     - name: Get list of Docker images
       shell: docker images -aq
@@ -335,7 +375,6 @@
       when: 
         - docker_exists.rc == 0
         - docker_images.stdout != ""
-      ignore_errors: yes
       
     - name: Get list of Docker volumes
       shell: docker volume ls -q
@@ -349,7 +388,6 @@
       when: 
         - docker_exists.rc == 0
         - docker_volumes.stdout != ""
-      ignore_errors: yes
       
     - name: Get list of Docker networks
       shell: docker network ls --filter type=custom -q
@@ -363,7 +401,6 @@
       when: 
         - docker_exists.rc == 0
         - docker_networks.stdout != ""
-      ignore_errors: yes
       
     - name: Check which Docker services exist
       systemd:
@@ -386,7 +423,6 @@
       when: 
         - item.status is defined
         - item.status.LoadState == "loaded"
-      ignore_errors: yes
       
     - name: Remove cri-dockerd package (Debian/Ubuntu)
       apt:
@@ -396,7 +432,6 @@
       when: 
         - ansible_os_family == "Debian"
         - cri_dockerd_exists.rc == 0
-      ignore_errors: yes
       
     - name: Remove cri-dockerd package (RHEL/CentOS/Rocky)
       yum:
@@ -405,7 +440,6 @@
       when: 
         - ansible_os_family == "RedHat"
         - cri_dockerd_exists.rc == 0
-      ignore_errors: yes
       
     - name: Remove Docker packages (Debian/Ubuntu)
       apt:
@@ -452,18 +486,6 @@
         - /var/run/containerd
         - /var/run/cri-dockerd.sock
         - /run/containerd
-      ignore_errors: yes
-      
-    - name: Force unmount and remove busy Docker directories
-      shell: |
-        if mountpoint -q {{ item }}; then
-          umount -f {{ item }} 2>/dev/null || true
-        fi
-        rm -rf {{ item }} 2>/dev/null || true
-      loop:
-        - /var/run/docker
-        - /run/docker
-      ignore_errors: yes
         
     - name: Remove Docker repository files
       file:
@@ -487,6 +509,7 @@
   hosts: k8s_control_plane:k8s_workers
   become: true
   gather_facts: yes
+  serial: 1
   
   tasks:
     - name: Remove Kubernetes kernel modules configuration
@@ -518,17 +541,6 @@
         - ip_vs_sh
       ignore_errors: yes
       
-    - name: Re-enable swap
-      command: swapon -a
-      ignore_errors: yes
-      
-    - name: Restore swap entries in /etc/fstab
-      replace:
-        path: /etc/fstab
-        regexp: '^#\s*(.+\s+swap\s+.*)$'
-        replace: '\1'
-      ignore_errors: yes
-      
     - name: Reload systemd daemon
       systemd:
         daemon_reload: yes
@@ -551,29 +563,6 @@
       systemd:
         daemon_reload: yes
         
-    - name: Clean iptables rules (Kubernetes)
-      shell: |
-        iptables -F
-        iptables -X
-        iptables -t nat -F
-        iptables -t nat -X
-        iptables -t mangle -F
-        iptables -t mangle -X
-        iptables -P INPUT ACCEPT
-        iptables -P FORWARD ACCEPT
-        iptables -P OUTPUT ACCEPT
-      ignore_errors: yes
-      
-    - name: Clean ip6tables rules
-      shell: |
-        ip6tables -F
-        ip6tables -X
-        ip6tables -t nat -F
-        ip6tables -t nat -X
-        ip6tables -t mangle -F
-        ip6tables -t mangle -X
-      ignore_errors: yes
-      
     - name: Remove network interfaces created by Kubernetes
       shell: |
         ip link delete cni0 2>/dev/null || true
@@ -601,18 +590,9 @@
   hosts: k8s_control_plane:k8s_workers
   become: true
   gather_facts: yes
-  
+  serial: 1
+
   tasks:
-    - name: Update package cache (Debian/Ubuntu)
-      apt:
-        update_cache: yes
-      when: ansible_os_family == "Debian"
-      
-    - name: Update package cache (RHEL/CentOS/Rocky)
-      yum:
-        update_cache: yes
-      when: ansible_os_family == "RedHat"
-      
     - name: Check for remaining Kubernetes processes
       shell: ps aux | grep -E 'kube|etcd|docker|containerd' | grep -v grep
       register: remaining_processes
@@ -675,8 +655,10 @@
           - "  ✓ Docker and containerd"
           - "  ✓ HAProxy and Keepalived"
           - "  ✓ All container images and volumes"
-          - "  ✓ All configuration files"
-          - "  ✓ Network interfaces and iptables rules"
+          - "  ✓ Kubernetes and Docker configuration files"
+          - "  ✓ Kubernetes and Docker virtual interfaces"
+          - "  ✓ Host firewall tables and policies preserved"
+          - "  ✓ Swap configuration preserved"
           - ""
           - "Nodes affected: {{ (groups.get('k8s_control_plane', []) + groups.get('k8s_workers', [])) | join(', ') }}"
           - ""

@@ -17,6 +17,7 @@ The playbooks in this repository are categorized into four lifecycle areas. Belo
 #### `master-worker-k8s.yaml`
 * **Exact Scenario:** When you need a **lightweight, non-HA development, testing, or staging cluster** featuring a single control plane node and multiple workers[cite: 3].
 * **Backend Behavior:** Bypasses the infrastructure footprint of external load balancers, Keepalived, and dedicated VIPs[cite: 1, 3]. It handles cross-distribution OS configuration (Ubuntu, Debian, RHEL, CentOS, Rocky Linux), permanently disables system swap, installs the Docker/containerd runtime via `cri-dockerd`, configures the master using its standard host IP, installs Calico, and joins your worker nodes[cite: 3].
+* **Bootstrap versions:** Kubernetes packages are sourced from the `v1.37` stable channel (currently `1.37.3`); Docker packages track the latest version in Docker's stable repository; `cri-dockerd` uses release `0.4.11`. These settings affect fresh installations only—the playbook does not upgrade Docker or Kubernetes when it detects they are already installed.
 
 ### 2. Day-2 Management & Resource Deployment
 
@@ -110,10 +111,36 @@ Note: You will be prompted directly in your terminal to provide an alphanumeric 
     Tip: The resulting archive directory matches the naming convention: ../k8s-backups/<ansible_host>-<date>[cite: 5].
 
 5. Running Full Disaster Recovery Restores
-    To recreate application workspaces from a clean backup snapshot folder while skipping default platform layers:
-      ``` ansible-playbook -i inventory/hosts.yaml k8s_restore.yml -e "backup_root=k8s-backup-2026-01-20" ```
+    To apply a controller-local backup to a freshly provisioned cluster, set `backup_dir` to the extracted `k8s-backup` folder and target the destination control plane:
+      ```bash
+      ansible-playbook -i inventory/ha-hosts.yaml k8s_restore.yml \
+        --limit master-app02 \
+        -e "backup_dir=$PWD/../k8s-backups/<backup-name>/k8s-backup"
+      ```
+    The destination cluster must already be initialized and reachable, and `yq` must be installed on its control-plane host. This restores the Kubernetes resource manifests captured by `k8s_backup.yml`; it does not back up persistent volume contents or Secret manifests.
 
-6. Full Infrastructure Destruction
-    To purge all components, packages, runtime engines, and networking configurations:
-    ansible-playbook -i inventory/hosts.yaml destroy-docker-k8s.yaml
-    Note: This playbook is highly destructive and requires typing the confirmation string destroy to proceed past the safety gate[cite: 8].
+6. Node Diagnostics, Reset, and Full Destruction
+   Diagnose kubelet and runtime state across control-plane and worker nodes:
+   ```bash
+   ansible-playbook -i inventory/ha-hosts.yaml debug-kubelet.yaml --limit master-app01
+   ```
+
+   Reset Kubernetes state on one selected node at a time; drain workloads before resetting a live cluster node:
+   ```bash
+   ansible-playbook -i inventory/ha-hosts.yaml reset-cluster.yaml --limit master-app02
+   ```
+   This stops kubelet and removes node-local Kubernetes/CNI state. It preserves Docker/containerd, firewall rules, CNI binaries, and user kubeconfig files. `kubeadm reset` does not delete the old Node object from the API; remove it from a reachable cluster with `kubectl delete node <node-name>` if needed.
+
+   To completely decommission all control-plane and worker nodes, inspect the inventory first and provide the required explicit confirmation:
+   ```bash
+   ansible-playbook -i inventory/ha-hosts.yaml destroy-docker-k8s.yaml \
+     -e "destroy_confirmation=DESTROY-CLUSTER-AND-DATA"
+   ```
+   This removes Kubernetes, Docker/containerd, and Docker images, containers, and volumes from the selected cluster nodes, one host at a time. It does not flush host firewall rules, remove user kubeconfig files, or re-enable swap automatically. Back up any data you need before running it.
+
+7. Installing Prometheus Node Exporter
+   Configure up to 9 targets in `inventory/node-exporter-hosts.yaml`, then run:
+   ```bash
+   ansible-playbook -i inventory/node-exporter-hosts.yaml node-exporter.yaml --ask-pass --ask-become-pass
+   ```
+   The playbook installs one host at a time and supports Linux distributions that use systemd and have a matching upstream Node Exporter architecture build. The Ansible controller downloads and verifies the release archive, then copies it to each target; target hosts do not need direct GitHub access. Windows and macOS require platform-specific exporters and are not covered by this playbook.
