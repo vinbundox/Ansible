@@ -39,12 +39,12 @@ all:
     k8s_control_plane:
       hosts:
         master-app01:
-          ansible_host: 192.168.102.91
+          ansible_host:  **.**.**.**
           first_control_plane: true
           keepalived_priority: 110
           keepalived_state: "MASTER"
         master-app02:
-          ansible_host: 192.168.102.92
+          ansible_host:  **.**.**.**
           keepalived_priority: 100
           keepalived_state: "BACKUP"
     
@@ -58,9 +58,9 @@ all:
       hosts:
         # Uncomment when you have workers:
         # worker-01:
-        #   ansible_host: 192.168.102.101
+        #   ansible_host:  **.**.**.**
         # worker-02:
-        #   ansible_host: 192.168.102.102
+        #   ansible_host: **.**.**.**
           
     # All cluster nodes
     k8s_cluster:
