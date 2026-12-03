@@ -1,47 +1,131 @@
 ---
-- name: Kubernetes FULL restore from backup
+- name: Restore Kubernetes resources to a target cluster
   hosts: k8s_control_plane
   gather_facts: false
+  become: true
 
   vars:
-    backup_root: "k8s-backup-2026-01-20"
+    backup_root: "{{ backup_dir | default('') }}"
     exclude_namespaces:
       - kube-system
       - kube-public
       - kube-node-lease
 
   tasks:
+    - name: Validate backup directory was provided
+      ansible.builtin.assert:
+        that:
+          - backup_root | length > 0
+        fail_msg: >-
+          Provide backup_dir as the local extracted k8s-backup folder,
+          for example -e backup_dir=../k8s-backups/<backup-name>/k8s-backup.
+      run_once: true
 
-    - name: Find namespace folders
-      find:
-        paths: "{{ backup_root }}"
-        file_type: directory
-        depth: 1
-      register: ns_dirs
+    - name: Check backup directory on Ansible controller
+      ansible.builtin.stat:
+        path: "{{ backup_root }}"
+      delegate_to: localhost
+      become: false
+      register: local_backup
+      run_once: true
 
-    - name: Create namespaces
-      shell: >
-        kubectl create ns {{ item.path | basename }}
-        --dry-run=client -o yaml | kubectl apply -f -
-      loop: "{{ ns_dirs.files }}"
-      when: item.path | basename not in exclude_namespaces
+    - name: Require a local backup directory
+      ansible.builtin.assert:
+        that:
+          - local_backup.stat.exists
+          - local_backup.stat.isdir
+        fail_msg: "The supplied backup_dir does not exist as a directory on the Ansible controller."
+      run_once: true
 
-    - name: Restore resources (cleaned)
-      shell: |
-        yq eval '
-          del(
-            .metadata.uid,
-            .metadata.resourceVersion,
-            .metadata.generation,
-            .metadata.creationTimestamp,
-            .metadata.managedFields,
-            .metadata.annotations."kubectl.kubernetes.io/last-applied-configuration",
-            .spec.clusterIP,
-            .spec.clusterIPs,
-            .spec.volumeName,
-            .status
-          )' {{ item }} | kubectl apply -f -
-      args:
-        executable: /bin/bash
-      loop: "{{ lookup('ansible.builtin.fileglob', backup_root + '/**/*.yaml', wantlist=True) }}"
-      ignore_errors: true
+    - name: Detect kubeconfig on destination control plane
+      ansible.builtin.shell: |
+        if [ -f ~/.kube/config ]; then
+          echo ~/.kube/config
+        elif [ -f /etc/kubernetes/admin.conf ]; then
+          echo /etc/kubernetes/admin.conf
+        else
+          exit 1
+        fi
+      register: kubeconfig
+      changed_when: false
+
+    - name: Create temporary restore directory on destination
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: k8s-restore_
+      register: restore_temp
+
+    - name: Stage and apply backup
+      block:
+        - name: Check yq is installed on destination control plane
+          ansible.builtin.command: yq --version
+          changed_when: false
+
+        - name: Copy local backup to destination control plane
+          ansible.builtin.copy:
+            src: "{{ backup_root }}/"
+            dest: "{{ restore_temp.path }}/k8s-backup/"
+            mode: preserve
+
+        - name: Find namespace folders in staged backup
+          ansible.builtin.find:
+            paths: "{{ restore_temp.path }}/k8s-backup"
+            file_type: directory
+            depth: 1
+          register: namespace_dirs
+
+        - name: Create namespaces on destination cluster
+          ansible.builtin.shell: |
+            export KUBECONFIG={{ kubeconfig.stdout | quote }}
+            kubectl create namespace {{ item.path | basename | quote }} \
+              --dry-run=client -o yaml | kubectl apply -f -
+          loop: "{{ namespace_dirs.files }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when: item.path | basename not in exclude_namespaces
+
+        - name: Find backed-up resource manifests
+          ansible.builtin.find:
+            paths: "{{ restore_temp.path }}/k8s-backup"
+            patterns: "*.yaml"
+            recurse: true
+            file_type: file
+          register: resource_manifests
+
+        - name: Remove cluster-specific fields and apply resources
+          ansible.builtin.shell: |
+            set -o pipefail
+            export KUBECONFIG={{ kubeconfig.stdout | quote }}
+            yq eval '
+              del(
+                .metadata.uid,
+                .metadata.resourceVersion,
+                .metadata.generation,
+                .metadata.creationTimestamp,
+                .metadata.managedFields,
+                .metadata.annotations."kubectl.kubernetes.io/last-applied-configuration",
+                .spec.clusterIP,
+                .spec.clusterIPs,
+                .spec.healthCheckNodePort,
+                .spec.volumeName,
+                .status
+              )' {{ item.path | quote }} | kubectl apply -f -
+          args:
+            executable: /bin/bash
+          loop: "{{ resource_manifests.files }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          when: item.path.split('/')[-3] not in exclude_namespaces
+
+      always:
+        - name: Remove temporary restore files from destination
+          ansible.builtin.file:
+            path: "{{ restore_temp.path }}"
+            state: absent
+          when:
+            - restore_temp is defined
+            - restore_temp.path is defined
+
+    - name: Report restore completion
+      ansible.builtin.debug:
+        msg: "Backup from {{ backup_root }} was applied to {{ inventory_hostname }}."

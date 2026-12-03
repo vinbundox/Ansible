@@ -1,0 +1,371 @@
+---
+- name: Resolve Node Exporter release
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    node_exporter_version: latest
+    github_api: https://api.github.com/repos/prometheus/node_exporter
+
+  tasks:
+    - name: Validate Node Exporter target count
+      ansible.builtin.assert:
+        that:
+          - groups['node_exporters'] | default([]) | length > 0
+          - groups['node_exporters'] | default([]) | length <= 9
+        fail_msg: "Configure between 1 and 9 hosts in the node_exporters inventory group"
+
+    - name: Fetch latest stable release from GitHub
+      ansible.builtin.uri:
+        url: "{{ github_api }}/releases/latest"
+        return_content: true
+        status_code: 200
+        timeout: 30
+      register: github_release
+      retries: 3
+      delay: 5
+      until: github_release.status | default(0) == 200
+      when: node_exporter_version == "latest"
+
+    - name: Resolve deployment version
+      ansible.builtin.set_fact:
+        resolved_version: >-
+          {{
+            (
+              github_release.json.tag_name
+              if node_exporter_version == 'latest'
+              else node_exporter_version
+            ) | regex_replace('^v', '')
+          }}
+
+    - name: Display selected version
+      ansible.builtin.debug:
+        msg: "Deploying Node Exporter {{ resolved_version }}"
+
+- name: Install and configure Prometheus Node Exporter
+  hosts: node_exporters
+  become: true
+  gather_facts: true
+  serial: 1
+
+  vars:
+    node_exporter_version: "{{ hostvars['localhost']['resolved_version'] }}"
+
+    node_exporter_user: node_exporter
+    node_exporter_group: node_exporter
+    node_exporter_port: 9100
+    node_exporter_listen_address: "0.0.0.0"
+
+    node_exporter_binary: /usr/local/bin/node_exporter
+    node_exporter_textfile_dir: /var/lib/node_exporter/textfile_collector
+
+    architecture_map:
+      x86_64: amd64
+      aarch64: arm64
+      i386: 386
+      i686: 386
+      armv5tel: armv5
+      armv6l: armv6
+      armv7l: armv7
+      mips: mips
+      mipsle: mipsle
+      mips64: mips64
+      mips64le: mips64le
+      ppc64: ppc64
+      ppc64le: ppc64le
+      riscv64: riscv64
+      s390x: s390x
+
+    node_exporter_arch: "{{ architecture_map.get(ansible_architecture, '') }}"
+
+    node_exporter_archive: >-
+      node_exporter-{{ node_exporter_version }}.linux-{{ node_exporter_arch }}
+
+    node_exporter_release_url: >-
+      https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}
+
+    node_exporter_health_url: "http://127.0.0.1:{{ node_exporter_port }}"
+
+  pre_tasks:
+    - name: Validate operating system and architecture
+      ansible.builtin.assert:
+        that:
+          - ansible_system == "Linux"
+          - ansible_service_mgr == "systemd"
+          - ansible_architecture in architecture_map
+        fail_msg: >-
+          Unsupported target: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          ({{ ansible_architecture }}, service manager {{ ansible_service_mgr }}).
+          This playbook supports Linux systems using systemd and a Node Exporter release architecture.
+
+    - name: Install archive and TLS dependencies
+      ansible.builtin.package:
+        name:
+          - ca-certificates
+          - tar
+          - gzip
+        state: present
+
+  tasks:
+    - name: Create Node Exporter system group
+      ansible.builtin.group:
+        name: "{{ node_exporter_group }}"
+        system: true
+        state: present
+
+    - name: Create Node Exporter system user
+      ansible.builtin.user:
+        name: "{{ node_exporter_user }}"
+        group: "{{ node_exporter_group }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+        state: present
+
+    - name: Create textfile collector directory
+      ansible.builtin.file:
+        path: "{{ node_exporter_textfile_dir }}"
+        state: directory
+        owner: root
+        group: "{{ node_exporter_group }}"
+        mode: "0750"
+
+    - name: Check existing Node Exporter binary
+      ansible.builtin.stat:
+        path: "{{ node_exporter_binary }}"
+      register: existing_binary
+
+    - name: Get installed Node Exporter version
+      ansible.builtin.command:
+        argv:
+          - "{{ node_exporter_binary }}"
+          - --version
+      register: installed_version
+      changed_when: false
+      failed_when: false
+      when: existing_binary.stat.exists
+
+    - name: Determine whether installation is required
+      ansible.builtin.set_fact:
+        installation_required: >-
+          {{
+            not existing_binary.stat.exists
+            or installed_version.rc | default(1) != 0
+            or node_exporter_version !=
+            (
+              installed_version.stdout | default('')
+              | regex_findall('version ([0-9.]+)')
+              | first | default('')
+            )
+          }}
+
+    - name: Install or upgrade Node Exporter
+      when: installation_required | bool
+      block:
+        - name: Create temporary controller download directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: node_exporter_
+          delegate_to: localhost
+          become: false
+          register: controller_temp_dir
+
+        - name: Create temporary installation directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: node_exporter_
+          register: temp_dir
+
+        - name: Download and verify release archive on controller
+          ansible.builtin.get_url:
+            url: "{{ node_exporter_release_url }}/{{ node_exporter_archive }}.tar.gz"
+            dest: "{{ controller_temp_dir.path }}/node_exporter.tar.gz"
+            checksum: "sha256:{{ node_exporter_release_url }}/sha256sums.txt"
+            mode: "0644"
+            timeout: 60
+          register: download_result
+          retries: 3
+          delay: 5
+          until: download_result is succeeded
+          delegate_to: localhost
+          become: false
+
+        - name: Copy release archive to target
+          ansible.builtin.copy:
+            src: "{{ controller_temp_dir.path }}/node_exporter.tar.gz"
+            dest: "{{ temp_dir.path }}/node_exporter.tar.gz"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Extract Node Exporter archive
+          ansible.builtin.unarchive:
+            src: "{{ temp_dir.path }}/node_exporter.tar.gz"
+            dest: "{{ temp_dir.path }}"
+            remote_src: true
+
+        - name: Install Node Exporter binary
+          ansible.builtin.command:
+            argv:
+              - install
+              - -o
+              - root
+              - -g
+              - root
+              - -m
+              - "0755"
+              - "{{ temp_dir.path }}/{{ node_exporter_archive }}/node_exporter"
+              - "{{ node_exporter_binary }}"
+          register: binary_install
+          changed_when: binary_install.rc == 0
+          retries: 3
+          delay: 5
+          until: binary_install is succeeded
+          notify: Restart Node Exporter
+
+      always:
+        - name: Remove temporary installation files
+          ansible.builtin.file:
+            path: "{{ temp_dir.path }}"
+            state: absent
+          when:
+            - temp_dir is defined
+            - temp_dir.path is defined
+
+        - name: Remove temporary controller download files
+          ansible.builtin.file:
+            path: "{{ controller_temp_dir.path }}"
+            state: absent
+          when:
+            - controller_temp_dir is defined
+            - controller_temp_dir.path is defined
+          delegate_to: localhost
+          become: false
+
+    - name: Create Node Exporter systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/node_exporter.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Prometheus Node Exporter
+          Documentation=https://github.com/prometheus/node_exporter
+          Wants=network-online.target
+          After=network-online.target
+          StartLimitIntervalSec=60
+          StartLimitBurst=5
+
+          [Service]
+          Type=simple
+          User={{ node_exporter_user }}
+          Group={{ node_exporter_group }}
+
+          ExecStart={{ node_exporter_binary }} \
+            --web.listen-address={{ node_exporter_listen_address }}:{{ node_exporter_port }} \
+            --collector.textfile.directory={{ node_exporter_textfile_dir }}
+
+          Restart=on-failure
+          RestartSec=5s
+          TimeoutStopSec=20s
+
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=read-only
+          ProtectKernelTunables=true
+          ProtectKernelModules=true
+          ProtectControlGroups=true
+          RestrictSUIDSGID=true
+          LockPersonality=true
+          CapabilityBoundingSet=
+          AmbientCapabilities=
+          UMask=0027
+
+          StandardOutput=journal
+          StandardError=journal
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart Node Exporter
+
+    - name: Apply pending service changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start Node Exporter
+      ansible.builtin.systemd_service:
+        name: node_exporter.service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Wait for Node Exporter port
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ node_exporter_port }}"
+        state: started
+        timeout: 30
+
+    - name: Check Node Exporter metrics endpoint
+      ansible.builtin.uri:
+        url: "{{ node_exporter_health_url }}/metrics"
+        method: GET
+        status_code: 200
+        return_content: true
+        use_proxy: false
+        timeout: 30
+      register: health_check
+      retries: 5
+      delay: 3
+      until: health_check.status | default(0) == 200
+
+    - name: Validate essential system metrics
+      ansible.builtin.assert:
+        that:
+          - "'node_exporter_build_info' in health_check.content"
+          - "'version=\"' ~ node_exporter_version ~ '\"' in health_check.content"
+          - "'node_cpu_seconds_total' in health_check.content"
+          - "'node_memory_MemAvailable_bytes' in health_check.content"
+          - "'node_filesystem_avail_bytes' in health_check.content"
+          - "'node_network_receive_bytes_total' in health_check.content"
+        fail_msg: "Node Exporter is running but expected metrics are missing"
+        success_msg: "CPU, memory, filesystem and network metrics verified"
+
+    - name: Verify systemd service status
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - node_exporter.service
+      register: service_status
+      changed_when: false
+
+    - name: Verify service starts on boot
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-enabled
+          - node_exporter.service
+      register: service_enabled
+      changed_when: false
+
+    - name: Display installation report
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "OS: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "Architecture: {{ node_exporter_arch }}"
+          - "Version: {{ node_exporter_version }}"
+          - "Service: {{ service_status.stdout }}"
+          - "Boot startup: {{ service_enabled.stdout }}"
+          - "Metrics check: HTTP {{ health_check.status }}"
+          - "Metrics URL: http://{{ ansible_host | default(inventory_hostname) }}:{{ node_exporter_port }}/metrics"
+
+  handlers:
+    - name: Restart Node Exporter
+      ansible.builtin.systemd_service:
+        name: node_exporter.service
+        daemon_reload: true
+        enabled: true
+        state: restarted

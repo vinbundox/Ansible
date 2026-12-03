@@ -1,31 +1,99 @@
 ---
-- name: Reset Kubernetes Cluster
-  hosts: k8s_control_plane
+- name: Reset selected Kubernetes cluster nodes
+  hosts: k8s_control_plane:k8s_workers
   become: true
-  gather_facts: true   # needed for interface/service facts below
+  gather_facts: true
+  serial: 1
 
   tasks:
-    - name: Drain and delete node (best-effort, only if API is still reachable)
-      ansible.builtin.shell: |
-        kubectl drain {{ inventory_hostname }} --ignore-daemonsets --delete-emptydir-data --force || true
-        kubectl delete node {{ inventory_hostname }} || true
-      environment:
-        KUBECONFIG: /etc/kubernetes/admin.conf
-      failed_when: false
+    - name: Require Linux with systemd
+      ansible.builtin.assert:
+        that:
+          - ansible_system == "Linux"
+          - ansible_service_mgr == "systemd"
+        fail_msg: "This reset playbook requires Linux with systemd."
+
+    - name: Check Kubernetes state
+      ansible.builtin.stat:
+        path: /etc/kubernetes
+      register: kubernetes_state
+
+    - name: Check kubeadm availability
+      ansible.builtin.shell: command -v kubeadm
+      register: kubeadm_available
       changed_when: false
-
-    - name: Reset kubeadm
-      ansible.builtin.shell: kubeadm reset -f --cri-socket unix:///var/run/cri-dockerd.sock
-      register: reset_result
       failed_when: false
 
-    - name: Stop kubelet before cleanup
-      ansible.builtin.systemd:
+    - name: Gather systemd service state
+      ansible.builtin.service_facts:
+
+    - name: Require kubeadm when Kubernetes state exists
+      ansible.builtin.assert:
+        that:
+          - not kubernetes_state.stat.exists or kubeadm_available.rc == 0
+        fail_msg: >-
+          Kubernetes state exists on {{ inventory_hostname }}, but kubeadm is unavailable.
+          Restore kubeadm before resetting this node to avoid an incomplete reset.
+
+    - name: Detect cri-dockerd socket
+      ansible.builtin.stat:
+        path: /var/run/cri-dockerd.sock
+      register: cri_dockerd_socket
+
+    - name: Detect containerd socket
+      ansible.builtin.stat:
+        path: /run/containerd/containerd.sock
+      register: containerd_socket
+
+    - name: Stop kubelet before reset
+      ansible.builtin.systemd_service:
         name: kubelet
         state: stopped
-      failed_when: false
+      when:
+        - "'kubelet.service' in ansible_facts.services"
+        - ansible_facts.services['kubelet.service'].state | default('') == 'running'
 
-    - name: Remove Kubernetes directories and state
+    - name: Reset node with kubeadm using cri-dockerd
+      ansible.builtin.command:
+        argv:
+          - kubeadm
+          - reset
+          - --force
+          - --cri-socket=unix:///var/run/cri-dockerd.sock
+      register: reset_result
+      when:
+        - kubernetes_state.stat.exists
+        - kubeadm_available.rc == 0
+        - cri_dockerd_socket.stat.exists
+
+    - name: Reset node with kubeadm using containerd
+      ansible.builtin.command:
+        argv:
+          - kubeadm
+          - reset
+          - --force
+          - --cri-socket=unix:///run/containerd/containerd.sock
+      register: reset_result
+      when:
+        - kubernetes_state.stat.exists
+        - kubeadm_available.rc == 0
+        - not cri_dockerd_socket.stat.exists
+        - containerd_socket.stat.exists
+
+    - name: Reset node with kubeadm using runtime auto-detection
+      ansible.builtin.command:
+        argv:
+          - kubeadm
+          - reset
+          - --force
+      register: reset_result
+      when:
+        - kubernetes_state.stat.exists
+        - kubeadm_available.rc == 0
+        - not cri_dockerd_socket.stat.exists
+        - not containerd_socket.stat.exists
+
+    - name: Remove Kubernetes node state and CNI configuration
       ansible.builtin.file:
         path: "{{ item }}"
         state: absent
@@ -33,60 +101,18 @@
         - /etc/kubernetes
         - /var/lib/etcd
         - /var/lib/kubelet
-        - /var/lib/haproxy
         - /var/lib/cni
         - /etc/cni/net.d
-        - /opt/cni/bin
-        - /root/.kube
-        - "/home/{{ ansible_env.SUDO_USER | default('ubuntu') }}/.kube"
         - /etc/systemd/system/kubelet.service.d
+      when: kubernetes_state.stat.exists
 
-    - name: Flush iptables rules left by kube-proxy/calico
-      ansible.builtin.shell: "{{ item }}"
-      loop:
-        - iptables-save | grep -v KUBE | grep -v CALI | grep -v cali | iptables-restore
-        - iptables -F
-        - iptables -X
-        - iptables -t nat -F
-        - iptables -t nat -X
-        - iptables -t mangle -F
-        - iptables -t mangle -X
-      failed_when: false
-      changed_when: false
-
-    - name: Clear ipvs rules if ipvs proxy mode was used
-      ansible.builtin.shell: ipvsadm --clear
-      failed_when: false
-      changed_when: false
-
-    - name: Remove leftover CNI/Calico virtual interfaces
-      ansible.builtin.shell: |
-        for iface in $(ip -o link show | awk -F': ' '{print $2}' | grep -E '^(cni0|flannel|cali|tunl0|vxlan.calico|calico)'); do
-          ip link delete "$iface" 2>/dev/null || true
-        done
-      failed_when: false
-      changed_when: false
-
-    - name: Restart container runtime
-      ansible.builtin.systemd:
-        name: cri-docker
-        state: restarted
+    - name: Reload systemd after kubelet configuration removal
+      ansible.builtin.systemd_service:
         daemon_reload: true
-      failed_when: false
 
-    - name: Restart containerd/docker (whichever backs cri-dockerd)
-      ansible.builtin.systemd:
-        name: docker
-        state: restarted
-      failed_when: false
-
-    - name: Reload systemd and restart kubelet
-      ansible.builtin.systemd:
-        name: kubelet
-        state: restarted
-        daemon_reload: true
-      failed_when: false
-
-    - name: Display reset status
+    - name: Report node reset
       ansible.builtin.debug:
-        msg: "✓ {{ inventory_hostname }} reset complete"
+        msg:
+          - "Kubernetes node state reset on {{ inventory_hostname }}."
+          - "Kubelet remains stopped; container runtimes and host firewall rules were not changed."
+          - "User kubeconfig files and CNI binaries were preserved."
